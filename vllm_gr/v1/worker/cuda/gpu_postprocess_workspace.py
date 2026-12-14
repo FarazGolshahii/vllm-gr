@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 
 if TYPE_CHECKING:
+    from vllm_gr.config import GRConfig
     from vllm_gr.ops.cuda.beam_radix_topk import BeamRadixScratch
     from vllm_gr.ops.cuda.beam_state import BeamStateScratch
     from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
@@ -94,8 +95,8 @@ class BeamPostprocessWorkspace:
 
     # Optional FlashInfer Top-K input shared by every batch adapter of this
     # worker. It is allocated with the workspace, during model load, so KV-cache
-    # sizing already counts it. None when ``gr.topk_select`` is not ``flash``,
-    # the device cannot run it, or no batch geometry qualifies.
+    # sizing already counts it. None for non-Flash selectors, unsupported
+    # devices or ineligible batch geometries.
     flash_logits: torch.Tensor | None = None
 
     # Request-local selection runs serially on the owning stream. Each graph
@@ -217,6 +218,8 @@ class BeamPostprocessWorkspacePool:
     """Prewarmed workspace buckets; request-time creation is intentionally absent."""
 
     def __init__(self) -> None:
+        # Only the largest admitted capture owns all row/slot alignments.
+        self.kernel_warmup_batch = 0
         self._buckets: dict[BeamPostprocessWorkspaceKey, BeamPostprocessWorkspace] = {}
 
     def add(self, workspace: BeamPostprocessWorkspace) -> None:
@@ -249,6 +252,78 @@ def flash_bytes(workspace: Any) -> int:
     return 0 if logits is None else logits.numel() * logits.element_size()
 
 
+@torch.inference_mode()
+def _prewarm_sliced_selection(
+    runner: Any, config: GRConfig, key: BeamPostprocessWorkspaceKey
+) -> int:
+    """Warm selection and return the capture batch for fixed-width Beam kernels."""
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+        prewarm_sliced_topk,
+        sliced_topk_warmup_rows,
+    )
+    from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+    from vllm_gr.v1.worker.cuda.head_projection import (
+        SLICE_AUTO,
+        head_slice_plan,
+        unconstrained_head_weight,
+    )
+
+    weight = unconstrained_head_weight(runner)
+    if weight is None:
+        return 0
+    options = config.deployment
+    limit = beam_execution_batch_limit(runner.vllm_config.scheduler_config)
+    batches = [b for b in options.beam_batch_sizes if b <= limit]
+    widths, candidates = options.beam_width, options.candidate_width
+    # Each Decode consumes the preceding stage's survivors. Only a
+    # per-parent schedule clamps K to the output width. A scalar K stays
+    # fixed even when the number of survivors decreases.
+    stages = {(key.beam_width, key.top_k)}
+    prefill_k = key.top_k
+    if widths and candidates and len(widths) > 1:
+        per_parent = len(set(candidates)) > 1 or max(widths) > max(candidates)
+        stages = {
+            (widths[i - 1], min(widths[i], candidates[i]) if per_parent else key.top_k)
+            for i in range(1, len(widths))
+        }
+        prefill_k = widths[0]
+
+    shapes: set[tuple[int, int, int]] = set()
+    for batch in batches:
+        for width, top_k in stages:
+            rows = batch * width
+            sliced, cols = head_slice_plan(
+                rows,
+                weight.shape[0],
+                weight.element_size(),
+                SLICE_AUTO,
+                options.head_slice_min_rows,
+                int(options.head_slice_max_mb * 2**20),
+            )
+            if sliced:
+                shapes.add((sliced_topk_warmup_rows(rows, cols), top_k, cols))
+    if not shapes:
+        return 0
+    # Prefill uses full-vocabulary i64 even with the sliced Decode selector.
+    shapes.update((sliced_topk_warmup_rows(batch, 0), prefill_k, 0) for batch in batches)
+    for rows, top_k, cols in sorted(shapes):
+        prewarm_sliced_topk(
+            rows=rows,
+            vocab_size=weight.shape[0],
+            top_k=top_k,
+            slice_cols=cols,
+            dtype=weight.dtype,
+            device=weight.device,
+            keep_limit=options.topk_keep,
+        )
+    torch.accelerator.synchronize(weight.device)
+    logger.info("vllm-gr: warmed flash_sliced Top-K kernels for %d shapes", len(shapes))
+    # Changing widths or per-parent K use the dynamic Beam implementation.
+    if len(set(widths or ())) > 1 or len(set(candidates or ())) > 1 or key.top_k < key.beam_width:
+        return 0
+    return max(batches)
+
+
 def initialize_beam_postprocess_workspaces(
     runner,
     *,
@@ -266,10 +341,12 @@ def initialize_beam_postprocess_workspaces(
 
     from vllm_gr.config import resolve_candidate_width
     from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-    from vllm_gr.ops.cuda.unconstrained_topk_mcap import flash_logits_rows
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+        FLASH_MAX_TOP_K,
+        flash_logits_rows,
     )
+    from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
     width = gr_cfg.beam_max_width
@@ -300,12 +377,26 @@ def initialize_beam_postprocess_workspaces(
     flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
     if (
-        deployment.topk_select == "flash"
+        deployment.topk_select in ("flash", "flash_wide")
         and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)
     ):
-        flash_rows = flash_logits_rows(int(width), resolved_max_batch)
-        flash_vocab_size = int(runner.model_config.get_vocab_size()) if flash_rows else 0
+        if deployment.topk_select == "flash":
+            flash_rows = flash_logits_rows(int(width), resolved_max_batch)
+            flash_vocab_size = int(runner.model_config.get_vocab_size()) if flash_rows else 0
+        elif (
+            gr_cfg.beam_max_decode_steps > 1
+            and dtype in (torch.float16, torch.bfloat16)
+            and candidate_width <= FLASH_MAX_TOP_K
+        ):
+            # Only the wide Decode buffer follows admission. The shared
+            # workspace must still match the Beam context's fixed capacity.
+            limit = beam_execution_batch_limit(runner.vllm_config.scheduler_config)
+            vocab = int(runner.model_config.get_vocab_size())
+            flash_rows = flash_logits_rows(
+                int(width), min(resolved_max_batch, limit), wide_vocab_size=vocab
+            )
+            flash_vocab_size = vocab if flash_rows else 0
 
     key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)
@@ -334,6 +425,15 @@ def initialize_beam_postprocess_workspaces(
         enable_radix_topk=enable_radix_topk,
     )
     pool = BeamPostprocessWorkspacePool()
+    kernel_config = getattr(runner.vllm_config, "kernel_config", None)
+    if (
+        deployment.topk_select == "flash_sliced"
+        and deployment.head_slice == "auto"
+        and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
+        and gr_cfg.beam_max_decode_steps > 1
+        and getattr(kernel_config, "enable_jit_warmup", False)
+    ):
+        pool.kernel_warmup_batch = _prewarm_sliced_selection(runner, gr_cfg, key)
     pool.add(workspace)
     runner._beam_postprocess_workspaces = pool
     logger.info(
@@ -360,6 +460,9 @@ def make_load_model_with_beam_postprocess_workspace(original):
         result = original(self, *args, **kwargs)
         workspace_pool = initialize_beam_postprocess_workspaces(self)
         if workspace_pool is not None:
+            from vllm_gr.v1.worker.cuda.slice_order_cache import prepare_slice_cache
+
+            prepare_slice_cache(self)
             # The pool is allocated after native load_model has measured the
             # model weights, but before Worker memory profiling.  Treat its
             # device storage as model-owned memory so KV-cache capacity is not

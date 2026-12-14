@@ -825,6 +825,84 @@ def _expect_flash(backend: str) -> bool:
 _FLASH_BACKENDS = pytest.mark.parametrize("backend", ["flashinfer", "reference_topk"])
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend,top_k", [("flashinfer", 256), ("reference_topk", 128), ("unavailable", 128)]
+)
+@pytest.mark.parametrize("scaled", [False, True])  # type: ignore[misc]
+def test_flash_sliced_prunes_only_strict_losers(
+    backend: str, top_k: int, scaled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vllm_gr.ops.cuda.unconstrained_topk_mcap as mcap
+
+    calls = _flash_backend(backend, monkeypatch)
+    if backend == "unavailable":
+        monkeypatch.setattr(mcap, "_flash_topk_kernel", lambda device_index: None)
+    elif backend == "flashinfer" and not _flash_supported():
+        pytest.skip("FilteredTopK not available")
+
+    rows, cols = 512, 3 * LOCAL_TILE_SIZE
+    vocab = 2 * cols + LOCAL_TILE_SIZE + 13
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(731)
+    logits = torch.randn((rows, vocab), dtype=torch.bfloat16, device=device, generator=gen)
+    logits[0, : 2 * cols] = 0
+    logits[0, 2 * cols :] = 1  # Pruned tiles still contribute to the denominator.
+    logits[1].zero_()
+    logits[1, ::2] = -0.0  # Earlier IDs must displace equal scores in the first slice.
+    logits[2].fill_(float("-inf"))
+    logits[2, -3:] = float("nan")
+    logits[3, -5:] = float("inf")
+    temp = torch.ones(rows, device=device)
+    temp[::2] = 0
+    if scaled:
+        temp[1::3] = 0.6
+        temp[2::3] = 0.7
+        logits[4].fill_(-10)
+        logits[4, -top_k + 1 :] = 3
+        logits[4, -top_k - 1] = 1.234375
+        logits[4, -top_k] = 1.2421875
+    reference = allocate_mcap_topk_scratch(rows, vocab, top_k, device, select="i64")
+    # A full row has a different stride from the compact GEMM outputs; its
+    # FP32 tile reductions can round differently even with the i64 selector.
+    full = _select_out(logits, temp, top_k, reference, unit_temperature=not scaled)
+    want = tuple(torch.empty_like(t) for t in full)
+    for start in range(0, vocab, cols):
+        stream_slice(
+            logits[:, start : start + cols].contiguous(),
+            temp,
+            top_k,
+            reference,
+            rows,
+            tile_offset=start // LOCAL_TILE_SIZE,
+        )
+    repair_emit(rows, top_k, reference, *want)
+    for idx in (0, 2, 3):
+        assert torch.equal(full[idx], want[idx])
+    torch.testing.assert_close(full[1], want[1], atol=4e-6, rtol=1e-6)
+
+    scratch = allocate_mcap_topk_scratch(rows, vocab, top_k, device, select="flash_sliced")
+    assert scratch.flash_logits is None
+    got = tuple(torch.empty_like(t) for t in want)
+    for i, start in enumerate((2 * cols, cols, 0)):
+        stream_slice(
+            logits[:, start : start + cols].contiguous(),
+            temp,
+            top_k,
+            scratch,
+            rows,
+            tile_offset=start // LOCAL_TILE_SIZE,
+            first=i == 0,
+            allow_inplace_flash=True,
+        )
+    repair_emit(rows, top_k, scratch, *got)
+    for actual, expected in zip(got, want, strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert (scratch.local_keys[0, : 6 * scratch.keep] == torch.iinfo(torch.int64).max).all()
+    if backend == "reference_topk":
+        assert calls == [(rows, vocab - 2 * cols)]
+
+
 @_FLASH_BACKENDS  # type: ignore[misc]
 @pytest.mark.parametrize("top_k", [1, 7])  # type: ignore[misc]
 def test_flash_topk_matches_i64_with_ties_signed_zero_and_nonfinite(
@@ -1400,3 +1478,27 @@ def test_mcap_i32_interleaved_and_defensive_guards() -> None:
     assert torch.equal(big_ids[-1], expected_ids)
     assert bool(big_valid.all().item())
     assert bool((big_counts == small_k).all().item())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("tail", [13, LOCAL_TILE_SIZE + 13])  # type: ignore[misc]
+def test_flash_sliced_prewarm_covers_alternate_first_slices(
+    monkeypatch: pytest.MonkeyPatch, tail: int
+) -> None:
+    from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
+
+    cols = 3 * LOCAL_TILE_SIZE
+    calls = _flash_backend("reference_topk", monkeypatch)
+    mcap.prewarm_sliced_topk(
+        rows=2048,
+        vocab_size=2 * cols + tail,
+        top_k=128,
+        slice_cols=cols,
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+    )
+    # The two full slices can both lead, but a short tail can only be merged.
+    assert sorted(width for _, width in calls) == sorted(
+        [cols, cols] + ([tail] if tail >= LOCAL_TILE_SIZE else [])
+    )
+    assert all(256 < rows < 2048 and rows % 16 == 0 for rows, _ in calls)

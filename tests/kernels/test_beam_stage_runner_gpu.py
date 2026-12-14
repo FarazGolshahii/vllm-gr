@@ -621,7 +621,12 @@ def test_final_ranking_applies_length_penalty_without_changing_logprobs(penalty,
     state.history_parent_ids[row, :2, 0] = 0
     owner.last_work.record()
 
-    result = owner.final_output.consume(owner)
+    output = owner.final_output
+    output.device.fill_(-1)
+    output.warmup_kernels(owner)
+    assert output.final_d2h_count == 0
+    assert (output.device == -1).all()
+    result = output.consume(owner)
 
     assert result.failure is None
     sequences = result.output.items[0].sequences
@@ -869,6 +874,9 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        bindings=(object(),) * 8,
+        beam=SimpleNamespace(state=SimpleNamespace(beam_width=rows // 8)),
+        head_slice_cols=lambda n: cols if n == rows else 0,
         temperatures=torch.ones(rows, device="cuda"),
     )
 
@@ -880,9 +888,16 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         patch.object(stage_runner, "stream_slice", lambda *args, **kwargs: None),
         patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None),
     ):
-        run()  # Warm up GEMM, including the tail shape, before measuring allocations.
+        # Only distinct GEMM shapes should run. Selection and calibration
+        # require real inputs and must not participate in projection warmup.
+        with patch.object(torch, "mm", wraps=torch.mm) as mm:
+            GPUBeamStageRunner.warmup_slice_projection(owner)
+            assert [call.args[1].shape[1] for call in mm.call_args_list] == [
+                cols,
+                vocab_size % cols,
+            ]
+        del mm
         torch.accelerator.synchronize()
-        owner._head_buffers.release_slice()
         # Reclaim transient cycles before sampling the process-level baseline;
         # none may disappear between that baseline and the peak measurement.
         gc.collect()
@@ -920,6 +935,35 @@ def test_sliced_head_non_divisible_vocab_peak_allocation():
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_wide_projection_reuses_only_matching_decode_storage() -> None:
+    weight = torch.randn((16, 32768), device="cuda", dtype=torch.bfloat16)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    shared = torch.empty((1024, 32768), device=weight.device, dtype=weight.dtype)
+    buffers = _HeadLogits((weight, ready), weight.device, wide_logits=shared)
+    owner = SimpleNamespace(
+        _head_layout=(weight, ready),
+        _head_buffers=buffers,
+        _head_slice_request=SLICE_AUTO,
+        _head_slice_min_rows=1024,
+        _head_slice_max_bytes=128 * 2**20,
+        _flash_temperature_ok=True,
+    )
+    assert not buffers.can_project_wide(512)
+    assert not buffers.can_project_wide(2048)
+    assert buffers.can_project_wide(1024)
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) == 0
+    hidden = torch.randn((1024, 16), device=weight.device, dtype=weight.dtype)
+    logits = GPUBeamStageRunner._try_transposed_head_logits(owner, hidden)
+    assert logits is not None
+    assert logits.data_ptr() == shared.data_ptr()
+    assert buffers.full is None
+    assert torch.equal(logits, hidden @ weight)
+    owner._flash_temperature_ok = False
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) > 0
 
 
 def test_transposed_head_gemm_only_when_slicing_is_requested():
@@ -1026,3 +1070,60 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
         for index in (0, 2, 3):
             got, want = result[index], expected[index]
             assert torch.equal(got, want)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_flash_sliced_calibration_freezes_per_step_and_resets_on_reload(tmp_path):
+    from vllm_gr.v1.worker.cuda.head_projection import (
+        close_head_slice_workspace,
+        head_slice_order,
+    )
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+    from vllm_gr.v1.worker.lm_head_cache import _refresh_head_cache
+
+    cols = 1024
+    vocab = 3 * cols + 5
+    weight = torch.empty((vocab, 8), dtype=torch.bfloat16, device="cuda")
+    head = SimpleNamespace(
+        weight=weight,
+        _gr_unconstrained_head_layout=(weight.T.contiguous(), CUDAEvent(external=True)),
+        _gr_slice_cache=SliceOrderCache(tmp_path),
+    )
+
+    def plan(step, rows=1):
+        return head_slice_order(head, step, rows, 4, vocab, cols)
+
+    hot, drift, short = plan(0), plan(1), plan(2)
+    valid = torch.tensor([[True, True, True, False]], device="cuda")
+
+    def observe(order, a, b):
+        tokens = torch.tensor([[a, a + 1, b, b + 1]], dtype=torch.int32, device="cuda")
+        order.observe(tokens, valid)
+
+    for i in range(2):
+        assert hot.order() is None
+        observe(hot, cols, 0)
+        observe(drift, i * cols, 0)
+        observe(short, 3 * cols, 0)
+    torch.accelerator.synchronize()
+    # Even a graceful stop immediately after batch two must publish ready hints.
+    close_head_slice_workspace(SimpleNamespace(model=SimpleNamespace(lm_head=head)))
+    restored = SimpleNamespace(_gr_slice_cache=SliceOrderCache(tmp_path))
+    assert head_slice_order(restored, 0, 1, 4, vocab, cols).order() == (cols, 3 * cols, 2 * cols, 0)
+    for step in (1, 2):
+        assert head_slice_order(restored, step, 1, 4, vocab, cols).order() == tuple(
+            range(0, vocab, cols)
+        )
+    for i in range(5):
+        key = [0, 1, 4, vocab, cols]
+        key[i] += 4
+        assert head_slice_order(restored, *key).order() is None
+    assert plan(0, rows=2).order() is None
+    assert plan(0).order() == (cols, 3 * cols, 2 * cols, 0)
+    assert drift.order() == short.order() == (0, cols, 2 * cols, 3 * cols)
+    observe(hot, 0, 0)
+    assert plan(0).order() == (cols, 3 * cols, 2 * cols, 0)
+    _refresh_head_cache(head, head)
+    assert head._gr_slice_cache is None
+    assert plan(0).order() is None
