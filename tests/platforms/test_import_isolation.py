@@ -16,9 +16,6 @@ from tests.helpers.paths import REPO_ROOT
 
 pytestmark = pytest.mark.cpu_test
 
-_VLLM_UNAVAILABLE_KEY = "vllm_phases_error"
-
-
 def _run_probe(code: str, out_path: Path, *args: str) -> dict[str, Any]:
     """Run an isolation probe script and load its JSON payload from ``out_path``."""
     result = subprocess.run(
@@ -33,11 +30,13 @@ def _run_probe(code: str, out_path: Path, *args: str) -> dict[str, Any]:
     return data
 
 
-def _require_vllm_phase(probe: dict[str, Any]) -> None:
-    """Fail clearly when a probe phase required vLLM or Torch that was unavailable."""
-    error = probe.get(_VLLM_UNAVAILABLE_KEY)
+def _phase_result(probe: dict[str, Any], phase: str) -> dict[str, Any]:
+    """Return one phase payload or fail only the owning test on a recorded error."""
+    data: dict[str, Any] = probe[phase]
+    error = data.get("error")
     if error is not None:
-        pytest.fail(f"vLLM/Torch unavailable for import-isolation probe: {error}")
+        pytest.fail(f"Import-isolation probe phase {phase!r} failed:\n{error}")
+    return data
 
 
 _MAIN_PROBE_CODE = """
@@ -45,159 +44,143 @@ import importlib
 import importlib.abc
 import importlib.metadata
 import json
-import os
 import sys
+import traceback
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
 out_path = Path(sys.argv[1])
-stale_dist_dir = sys.argv[2]
 results = {}
 
-# Phase 1: top-level vllm_gr import must stay lightweight and run preflight before GRLLM.
-def unexpected_version(distribution):
-    raise AssertionError(f"unexpected distribution lookup for {distribution}")
 
-with patch.object(importlib.metadata, "version", unexpected_version):
-    import vllm_gr
+def _run_phase(fn):
+    try:
+        return fn()
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        return {"error": traceback.format_exc()}
 
-pkg = {
-    "after_import_modules": sorted(sys.modules),
-    "dir_has_grllm": "GRLLM" in dir(vllm_gr),
-    "vars_has_grllm": "GRLLM" in vars(vllm_gr),
-}
 
-from vllm_gr import _env_check
+def _phase_package_import():
+    # Phase 1: top-level vllm_gr import must stay lightweight and run preflight before GRLLM.
+    def unexpected_version(distribution):
+        raise AssertionError(f"unexpected distribution lookup for {distribution}")
 
-try:
-    with patch.object(_env_check, "check_opencv_env", side_effect=RuntimeError("bad ABI")):
-        try:
-            vllm_gr.GRLLM
-        except RuntimeError as exc:
-            pkg["preflight_error"] = str(exc)
-        else:
-            raise AssertionError("preflight failure should stop the lazy import")
-    pkg["after_failed_preflight_modules"] = sorted(sys.modules)
-    pkg["vars_has_grllm_after_failure"] = "GRLLM" in vars(vllm_gr)
+    with patch.object(importlib.metadata, "version", unexpected_version):
+        import vllm_gr
 
-    frontend = ModuleType("vllm_gr.entrypoints.llm")
-    frontend.GRLLM = object()
-    sys.modules[frontend.__name__] = frontend
-    with patch.object(_env_check, "check_opencv_env") as preflight:
-        first = vllm_gr.GRLLM
-        second = vllm_gr.GRLLM
-        pkg["lazy_identity_ok"] = first is frontend.GRLLM and second is frontend.GRLLM
-        preflight.assert_called_once_with()
-        pkg["preflight_call_count"] = preflight.call_count
-finally:
-    sys.modules.pop("vllm_gr.entrypoints.llm", None)
-    vars(vllm_gr).pop("GRLLM", None)
-results["package_import"] = pkg
+    pkg = {
+        "after_import_modules": sorted(sys.modules),
+        "dir_has_grllm": "GRLLM" in dir(vllm_gr),
+        "vars_has_grllm": "GRLLM" in vars(vllm_gr),
+    }
 
-# Phase 2: vllm_gr.platforms and BUILTIN_PROBES must stay free of hardware modules.
-import vllm_gr.platforms
+    from vllm_gr import _env_check
 
-platforms_pkg = {
-    "after_platforms_modules": sorted(sys.modules),
-}
-from vllm_gr.platforms import BUILTIN_PROBES
+    try:
+        with patch.object(_env_check, "check_opencv_env", side_effect=RuntimeError("bad ABI")):
+            try:
+                vllm_gr.GRLLM
+            except RuntimeError as exc:
+                pkg["preflight_error"] = str(exc)
+            else:
+                raise AssertionError("preflight failure should stop the lazy import")
+        pkg["after_failed_preflight_modules"] = sorted(sys.modules)
+        pkg["vars_has_grllm_after_failure"] = "GRLLM" in vars(vllm_gr)
 
-platforms_pkg["builtin_probes"] = sorted(BUILTIN_PROBES)
-platforms_pkg["after_builtin_probes_modules"] = sorted(sys.modules)
-results["platforms_package"] = platforms_pkg
+        frontend = ModuleType("vllm_gr.entrypoints.llm")
+        frontend.GRLLM = object()
+        sys.modules[frontend.__name__] = frontend
+        with patch.object(_env_check, "check_opencv_env") as preflight:
+            first = vllm_gr.GRLLM
+            second = vllm_gr.GRLLM
+            pkg["lazy_identity_ok"] = first is frontend.GRLLM and second is frontend.GRLLM
+            preflight.assert_called_once_with()
+            pkg["preflight_call_count"] = preflight.call_count
+    finally:
+        sys.modules.pop("vllm_gr.entrypoints.llm", None)
+        vars(vllm_gr).pop("GRLLM", None)
+    return pkg
 
-# Phase 3: runner contracts stay hardware-free (no torch or vllm).
-from vllm_gr.v1.worker import cuda, model_runner_contracts, runner
-from vllm_gr.v1.worker.cuda import v2
 
-results["runner_contracts"] = {
-    "after_runner_contracts_modules": sorted(sys.modules),
-    "cuda_pkg": cuda.__name__,
-    "v2_pkg": v2.__name__,
-    "is_worker_runner_patched_callable": callable(
-        model_runner_contracts.is_worker_runner_patched
-    ),
-    "require_gr_runner_callable": callable(runner.require_gr_runner),
-}
+def _phase_platforms_package():
+    # Phase 2: vllm_gr.platforms and BUILTIN_PROBES must stay free of hardware modules.
+    import vllm_gr.platforms
 
-try:
+    platforms_pkg = {
+        "after_platforms_modules": sorted(sys.modules),
+    }
+    from vllm_gr.platforms import BUILTIN_PROBES
+
+    platforms_pkg["builtin_probes"] = sorted(BUILTIN_PROBES)
+    platforms_pkg["after_builtin_probes_modules"] = sorted(sys.modules)
+    return platforms_pkg
+
+
+def _phase_runner_contracts():
+    # Phase 3: runner contracts stay hardware-free (no torch or vllm).
+    from vllm_gr.v1.worker import cuda, model_runner_contracts, runner
+    from vllm_gr.v1.worker.cuda import v2
+
+    return {
+        "after_runner_contracts_modules": sorted(sys.modules),
+        "cuda_pkg": cuda.__name__,
+        "v2_pkg": v2.__name__,
+        "is_worker_runner_patched_callable": callable(
+            model_runner_contracts.is_worker_runner_patched
+        ),
+        "require_gr_runner_callable": callable(runner.require_gr_runner),
+    }
+
+
+def _phase_workspace_v2():
     # Phase 4: shared workspace and V2 patch modules must not import V1 integration.
     blocked_packages = ("vllm_gr.platforms.npu.worker", "vllm_gr.platforms.npu.model_runner")
+    mod_names = (
+        "vllm_gr.v1.worker.model_runner_patch",
+        "vllm_gr.v1.worker.cuda.gpu_postprocess_workspace",
+        "vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch",
+    )
 
     def forbidden(name):
         return name == "vllm_gr.v1.worker.model_runner_common" or any(
             name == package or name.startswith(package + ".") for package in blocked_packages
         )
 
+    preexisting = [name for name in sys.modules if forbidden(name)]
+    if preexisting:
+        err = f"AssertionError: forbidden modules already loaded: {preexisting}"
+        return {mod_name: {"error": err} for mod_name in mod_names}
+
     class RejectInactiveIntegration(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
             if forbidden(fullname):
                 raise AssertionError(f"unexpected integration dependency: {fullname}")
 
-    assert not any(forbidden(name) for name in sys.modules)
     finder = RejectInactiveIntegration()
     sys.meta_path.insert(0, finder)
     workspace_v2_modules = {}
     try:
-        for mod_name in (
-            "vllm_gr.v1.worker.model_runner_patch",
-            "vllm_gr.v1.worker.cuda.gpu_postprocess_workspace",
-            "vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch",
-        ):
-            importlib.import_module(mod_name)
-            workspace_v2_modules[mod_name] = sorted(sys.modules)
+        for mod_name in mod_names:
+            try:
+                importlib.import_module(mod_name)
+                workspace_v2_modules[mod_name] = {"modules": sorted(sys.modules)}
+            except KeyboardInterrupt:
+                raise
+            except BaseException:
+                workspace_v2_modules[mod_name] = {"error": traceback.format_exc()}
     finally:
         sys.meta_path.remove(finder)
-    results["workspace_v2_modules"] = workspace_v2_modules
+    return workspace_v2_modules
 
-    # Phase 5: obsolete entry points must not replace native CUDA selection.
-    from importlib import metadata
-    from tests.helpers.native_platform import native_platform
+
+def _phase_platform_resolution():
+    # Phase 5: platform resolution for CUDA, unmatched OOT musa, and both MUSA classes.
     import vllm.platforms as native
-
-    orig_path = list(sys.path)
-    orig_backend = os.environ.get("VLLM_GR_BACKEND")
-    orig_disable = os.environ.get("VLLM_GR_DISABLE_BUILTIN_BACKENDS")
-    sys.path.insert(0, stale_dist_dir)
-    try:
-        stale_found = any(
-            entry.value == "missing_plugin:replacement"
-            for entry in metadata.entry_points(group="vllm_gr.platform_backends")
-        )
-        native.current_platform = native_platform("CUDA", "cuda")
-        os.environ["VLLM_GR_BACKEND"] = "old-replacement"
-        os.environ["VLLM_GR_DISABLE_BUILTIN_BACKENDS"] = "cuda"
-
-        installed_entry_points = metadata.entry_points
-        queried_groups = []
-
-        def current_group_only(*, group):
-            queried_groups.append(group)
-            assert group == "vllm_gr.platform_plugins", group
-            return installed_entry_points(group=group)
-
-        with patch.object(metadata, "entry_points", side_effect=current_group_only):
-            from vllm_gr.platforms import get_current_gr_platform
-
-            resolved_module = type(get_current_gr_platform()).__module__
-        results["obsolete_entry_point"] = {
-            "stale_found": stale_found,
-            "queried_groups": queried_groups,
-            "resolved_module": resolved_module,
-        }
-    finally:
-        sys.path[:] = orig_path
-        if orig_backend is None:
-            os.environ.pop("VLLM_GR_BACKEND", None)
-        else:
-            os.environ["VLLM_GR_BACKEND"] = orig_backend
-        if orig_disable is None:
-            os.environ.pop("VLLM_GR_DISABLE_BUILTIN_BACKENDS", None)
-        else:
-            os.environ["VLLM_GR_DISABLE_BUILTIN_BACKENDS"] = orig_disable
-
-    # Phase 6: platform resolution for CUDA, unmatched OOT musa, and both MUSA classes.
+    import vllm_gr.platforms
+    from tests.helpers.native_platform import native_platform
     from vllm_gr.platforms import UnsupportedBackendError, get_current_gr_platform
     from vllm_gr.v1.worker.prefill_graph_runner import (
         get_active_v1_prefill_graph_runner_cls,
@@ -219,60 +202,66 @@ try:
     oot_platform_cls = type(native.current_platform)
     musa_results = {}
     for platform_name in ("MtmlMUSAPlatform", "NonMtmlMUSAPlatform"):
-        for cached in (
-            "vllm_gr.platforms.musa.platform",
-            "vllm_gr.platforms.musa",
-            "vllm_musa.platform",
-            "vllm_musa",
-        ):
-            sys.modules.pop(cached, None)
-        if hasattr(vllm_gr.platforms, "musa"):
-            delattr(vllm_gr.platforms, "musa")
-
-        package = ModuleType("vllm_musa")
-        native_module = ModuleType("vllm_musa.platform")
-        native_module.MUSAPlatformBase = type(
-            "MUSAPlatformBase",
-            (oot_platform_cls,),
-            {"device_type": "musa", "__module__": native_module.__name__},
-        )
-        native_module.MUSAPlatform = type(
-            platform_name,
-            (native_module.MUSAPlatformBase,),
-            {"__module__": native_module.__name__},
-        )
-        sys.modules[package.__name__] = package
-        sys.modules[native_module.__name__] = native_module
-
-        native.current_platform = native_module.MUSAPlatform()
-        platform = get_current_gr_platform()
         try:
-            get_active_v1_prefill_graph_runner_cls()
-        except NotImplementedError as exc:
-            prefill_error = str(exc)
-        else:
-            prefill_error = None
-        musa_results[platform_name] = {
-            "backend_id": platform.backend_id,
-            "isinstance_native": isinstance(platform, native_module.MUSAPlatform),
-            "worker_cls": platform.get_gr_worker_cls(),
-            "modules": sorted(sys.modules),
-            "prefill_error": prefill_error,
-        }
+            for cached in (
+                "vllm_gr.platforms.musa.platform",
+                "vllm_gr.platforms.musa",
+                "vllm_musa.platform",
+                "vllm_musa",
+            ):
+                sys.modules.pop(cached, None)
+            if hasattr(vllm_gr.platforms, "musa"):
+                delattr(vllm_gr.platforms, "musa")
 
-    results["platform_resolution"] = {
+            package = ModuleType("vllm_musa")
+            native_module = ModuleType("vllm_musa.platform")
+            native_module.MUSAPlatformBase = type(
+                "MUSAPlatformBase",
+                (oot_platform_cls,),
+                {"device_type": "musa", "__module__": native_module.__name__},
+            )
+            native_module.MUSAPlatform = type(
+                platform_name,
+                (native_module.MUSAPlatformBase,),
+                {"__module__": native_module.__name__},
+            )
+            sys.modules[package.__name__] = package
+            sys.modules[native_module.__name__] = native_module
+
+            native.current_platform = native_module.MUSAPlatform()
+            platform = get_current_gr_platform()
+            try:
+                get_active_v1_prefill_graph_runner_cls()
+            except NotImplementedError as exc:
+                prefill_error = str(exc)
+            else:
+                prefill_error = None
+            musa_results[platform_name] = {
+                "backend_id": platform.backend_id,
+                "isinstance_native": isinstance(platform, native_module.MUSAPlatform),
+                "worker_cls": platform.get_gr_worker_cls(),
+                "modules": sorted(sys.modules),
+                "prefill_error": prefill_error,
+            }
+        except KeyboardInterrupt:
+            raise
+        except BaseException:
+            musa_results[platform_name] = {"error": traceback.format_exc()}
+
+    return {
         "cuda_backend_id": cuda_backend_id,
         "cuda_modules": cuda_modules,
         "oot_musa_rejected": oot_musa_rejected,
         "oot_musa_modules": oot_musa_modules,
         "musa": musa_results,
     }
-except ModuleNotFoundError as exc:
-    missing = exc.name or ""
-    if missing in ("vllm", "torch") or missing.startswith(("vllm.", "torch.")):
-        results["vllm_phases_error"] = f"{type(exc).__name__}: {exc}"
-    else:
-        raise
+
+
+results["package_import"] = _run_phase(_phase_package_import)
+results["platforms_package"] = _run_phase(_phase_platforms_package)
+results["runner_contracts"] = _run_phase(_phase_runner_contracts)
+results["workspace_v2_modules"] = _phase_workspace_v2()
+results["platform_resolution"] = _run_phase(_phase_platform_resolution)
 
 out_path.write_text(json.dumps(results), encoding="utf-8")
 """
@@ -284,80 +273,98 @@ import importlib.util
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 from unittest.mock import patch
 
 out_path = Path(sys.argv[1])
 results = {}
 
-# Phase 1: shared execution modules must not pull in any platform implementation.
-orig_autoload = os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD")
-orig_plugins = os.environ.get("VLLM_PLUGINS")
-orig_find_spec = importlib.util.find_spec
 
-os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-os.environ["VLLM_PLUGINS"] = ""
+def _run_phase(fn):
+    try:
+        return fn()
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        return {"error": traceback.format_exc()}
 
-def _hide_accelerator_probes(name, *args, **kwargs):
-    if name in ("torch_npu", "torch_mlu", "triton", "pytorch-triton-xpu"):
-        return None
-    return orig_find_spec(name, *args, **kwargs)
 
-importlib.util.find_spec = _hide_accelerator_probes
-try:
-    for suffix in (
-        "worker.gr_execution",
-        "worker.model_runner_common",
-        "worker.model_runner_patch",
-        "worker.gr_startup",
-        "worker.runner",
-        "engine.worker_readiness",
-    ):
-        importlib.import_module("vllm_gr.v1." + suffix)
-    results["shared_execution_modules"] = sorted(sys.modules)
-finally:
-    importlib.util.find_spec = orig_find_spec
-    if orig_autoload is None:
-        os.environ.pop("TORCH_DEVICE_BACKEND_AUTOLOAD", None)
-    else:
-        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = orig_autoload
-    if orig_plugins is None:
-        os.environ.pop("VLLM_PLUGINS", None)
-    else:
-        os.environ["VLLM_PLUGINS"] = orig_plugins
+def _phase_shared_execution():
+    # Phase 1: shared execution modules must not pull in any platform implementation.
+    orig_autoload = os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD")
+    orig_plugins = os.environ.get("VLLM_PLUGINS")
+    orig_find_spec = importlib.util.find_spec
 
-# Phase 2: full-logits plugin initialization must skip sliced-logits imports.
-blocked = (
-    "vllm_gr.v1.worker.sliced_logits_patch",
-    "vllm_gr.ops.sliced_logits",
-)
-assert not any(name in sys.modules for name in blocked)
+    os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    os.environ["VLLM_PLUGINS"] = ""
 
-class RejectSlicedLogits(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname in blocked:
-            raise AssertionError(f"full-logits plugin attempted to import {fullname}")
+    def _hide_accelerator_probes(name, *args, **kwargs):
+        if name in ("torch_npu", "torch_mlu", "triton", "pytorch-triton-xpu"):
+            return None
+        return orig_find_spec(name, *args, **kwargs)
 
-finder = RejectSlicedLogits()
-sys.meta_path.insert(0, finder)
-try:
-    from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.plugin import initialize_runtime
+    importlib.util.find_spec = _hide_accelerator_probes
+    try:
+        for suffix in (
+            "worker.gr_execution",
+            "worker.model_runner_common",
+            "worker.model_runner_patch",
+            "worker.gr_startup",
+            "worker.runner",
+            "engine.worker_readiness",
+        ):
+            importlib.import_module("vllm_gr.v1." + suffix)
+        return {"modules": sorted(sys.modules)}
+    finally:
+        importlib.util.find_spec = orig_find_spec
+        if orig_autoload is None:
+            os.environ.pop("TORCH_DEVICE_BACKEND_AUTOLOAD", None)
+        else:
+            os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = orig_autoload
+        if orig_plugins is None:
+            os.environ.pop("VLLM_PLUGINS", None)
+        else:
+            os.environ["VLLM_PLUGINS"] = orig_plugins
 
-    class FullLogitsPlatform(GRPlatform):
-        enable_sliced_logits_patch = False
 
-        def check_environment(self):
-            return {}
+def _phase_full_logits_plugin_init():
+    # Phase 2: full-logits plugin initialization must skip sliced-logits imports.
+    blocked = (
+        "vllm_gr.v1.worker.sliced_logits_patch",
+        "vllm_gr.ops.sliced_logits",
+    )
+    assert not any(name in sys.modules for name in blocked)
 
-    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=FullLogitsPlatform()):
-        state = initialize_runtime()
-    results["full_logits_plugin_init"] = {
-        "batch_and_fork_status": state["patches"]["batch_and_fork"],
-        "modules": sorted(sys.modules),
-    }
-finally:
-    sys.meta_path.remove(finder)
+    class RejectSlicedLogits(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname in blocked:
+                raise AssertionError(f"full-logits plugin attempted to import {fullname}")
+
+    finder = RejectSlicedLogits()
+    sys.meta_path.insert(0, finder)
+    try:
+        from vllm_gr.platforms.interface import GRPlatform
+        from vllm_gr.plugin import initialize_runtime
+
+        class FullLogitsPlatform(GRPlatform):
+            enable_sliced_logits_patch = False
+
+            def check_environment(self):
+                return {}
+
+        with patch("vllm_gr.platforms.get_current_gr_platform", return_value=FullLogitsPlatform()):
+            state = initialize_runtime()
+        return {
+            "batch_and_fork_status": state["patches"]["batch_and_fork"],
+            "modules": sorted(sys.modules),
+        }
+    finally:
+        sys.meta_path.remove(finder)
+
+
+results["shared_execution"] = _run_phase(_phase_shared_execution)
+results["full_logits_plugin_init"] = _run_phase(_phase_full_logits_plugin_init)
 
 out_path.write_text(json.dumps(results), encoding="utf-8")
 """
@@ -365,18 +372,8 @@ out_path.write_text(json.dumps(results), encoding="utf-8")
 
 @pytest.fixture(scope="session")  # type: ignore[misc]
 def _import_isolation_probe(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    # Reproduce an environment that still contains a distribution from the
-    # retired plugin system. Its broken import must be irrelevant to selection.
-    stale_dist_dir = tmp_path_factory.mktemp("stale_dist")
-    dist = stale_dist_dir / "stale_gr_plugin-1.0.dist-info"
-    dist.mkdir()
-    (dist / "METADATA").write_text("Name: stale-gr-plugin\nVersion: 1.0\n", encoding="utf-8")
-    (dist / "entry_points.txt").write_text(
-        "[vllm_gr.platform_backends]\ncuda = missing_plugin:replacement\n",
-        encoding="utf-8",
-    )
     out_path = tmp_path_factory.mktemp("import_probe") / "results.json"
-    return _run_probe(_MAIN_PROBE_CODE, out_path, str(stale_dist_dir))
+    return _run_probe(_MAIN_PROBE_CODE, out_path)
 
 
 @pytest.fixture(scope="session")  # type: ignore[misc]
@@ -391,7 +388,7 @@ def _shared_execution_and_full_logits_probe(
 def test_package_import_defers_runtime_checks_and_runs_opencv_before_grllm(
     _import_isolation_probe: dict[str, Any],
 ) -> None:
-    pkg = _import_isolation_probe["package_import"]
+    pkg = _phase_result(_import_isolation_probe, "package_import")
     after_import = set(pkg["after_import_modules"])
     assert "vllm" not in after_import
     assert "torch" not in after_import
@@ -412,7 +409,7 @@ def test_platform_package_and_builtins_do_not_load_hardware_modules(
     _import_isolation_probe: dict[str, Any],
     platform_name: str,
 ) -> None:
-    platforms_pkg = _import_isolation_probe["platforms_package"]
+    platforms_pkg = _phase_result(_import_isolation_probe, "platforms_package")
     after_platforms = set(platforms_pkg["after_platforms_modules"])
     assert "vllm_gr.config.parser" not in after_platforms
     assert "vllm_gr.config.models" not in after_platforms
@@ -435,8 +432,7 @@ def test_platform_package_and_builtins_do_not_load_hardware_modules(
     assert set(platforms_pkg["builtin_probes"]) == {"cuda", "rocm", "ascend", "musa", "mlu"}
     assert "torch_npu" not in set(platforms_pkg["after_builtin_probes_modules"])
 
-    _require_vllm_phase(_import_isolation_probe)
-    resolution = _import_isolation_probe["platform_resolution"]
+    resolution = _phase_result(_import_isolation_probe, "platform_resolution")
     assert resolution["cuda_backend_id"] == "cuda"
     cuda_modules = set(resolution["cuda_modules"])
     assert "vllm_gr.platforms.npu.gr_platform" not in cuda_modules
@@ -451,6 +447,8 @@ def test_platform_package_and_builtins_do_not_load_hardware_modules(
     assert "vllm_musa" not in set(resolution["oot_musa_modules"])
 
     musa = resolution["musa"][platform_name]
+    if "error" in musa:
+        pytest.fail(f"MUSA platform probe for {platform_name} failed:\n{musa['error']}")
     assert musa["backend_id"] == "musa"
     assert musa["isinstance_native"]
     assert musa["worker_cls"] == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
@@ -462,15 +460,48 @@ def test_platform_package_and_builtins_do_not_load_hardware_modules(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_obsolete_installed_entry_point_cannot_replace_native_cuda(
-    _import_isolation_probe: dict[str, Any],
-) -> None:
-    _require_vllm_phase(_import_isolation_probe)
-    result = _import_isolation_probe["obsolete_entry_point"]
-    assert result["stale_found"]
-    assert result["queried_groups"]
-    assert set(result["queried_groups"]) == {"vllm_gr.platform_plugins"}
-    assert result["resolved_module"] == "vllm_gr.platforms.cuda.platform"
+def test_obsolete_installed_entry_point_cannot_replace_native_cuda(tmp_path: Path) -> None:
+    # Reproduce an environment that still contains a distribution from the
+    # retired plugin system. Its broken import must be irrelevant to selection.
+    dist = tmp_path / "stale_gr_plugin-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: stale-gr-plugin\nVersion: 1.0\n", encoding="utf-8")
+    (dist / "entry_points.txt").write_text(
+        "[vllm_gr.platform_backends]\ncuda = missing_plugin:replacement\n",
+        encoding="utf-8",
+    )
+    code = """
+import os
+import sys
+from importlib import metadata
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+assert any(entry.value == "missing_plugin:replacement" for entry in
+           metadata.entry_points(group="vllm_gr.platform_backends"))
+from tests.helpers.native_platform import native_platform
+import vllm.platforms as native
+native.current_platform = native_platform("CUDA", "cuda")
+os.environ["VLLM_GR_BACKEND"] = "old-replacement"
+os.environ["VLLM_GR_DISABLE_BUILTIN_BACKENDS"] = "cuda"
+
+installed_entry_points = metadata.entry_points
+def current_group_only(*, group):
+    assert group == "vllm_gr.platform_plugins", group
+    return installed_entry_points(group=group)
+with patch.object(metadata, "entry_points", side_effect=current_group_only):
+    from vllm_gr.platforms import get_current_gr_platform
+
+    assert type(get_current_gr_platform()).__module__ == "vllm_gr.platforms.cuda.platform"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -564,7 +595,7 @@ assert not any(name in sys.modules for name in blocked)
 def test_full_logits_plugin_initialization_skips_sliced_logits_imports(
     _shared_execution_and_full_logits_probe: dict[str, Any],
 ) -> None:
-    result = _shared_execution_and_full_logits_probe["full_logits_plugin_init"]
+    result = _phase_result(_shared_execution_and_full_logits_probe, "full_logits_plugin_init")
     assert result["batch_and_fork_status"] in ("applied", "already_applied")
     blocked = (
         "vllm_gr.v1.worker.sliced_logits_patch",
@@ -587,7 +618,6 @@ def test_shared_workspace_and_v2_do_not_import_v1_integration(
     _import_isolation_probe: dict[str, Any],
     module_name: str,
 ) -> None:
-    _require_vllm_phase(_import_isolation_probe)
     blocked_packages = ("vllm_gr.platforms.npu.worker", "vllm_gr.platforms.npu.model_runner")
 
     def forbidden(name: str) -> bool:
@@ -595,7 +625,10 @@ def test_shared_workspace_and_v2_do_not_import_v1_integration(
             name == package or name.startswith(package + ".") for package in blocked_packages
         )
 
-    loaded = set(_import_isolation_probe["workspace_v2_modules"][module_name])
+    result = _import_isolation_probe["workspace_v2_modules"][module_name]
+    if "error" in result:
+        pytest.fail(f"Import-isolation probe for {module_name!r} failed:\n{result['error']}")
+    loaded = set(result["modules"])
     assert not any(forbidden(name) for name in loaded)
 
 
@@ -603,7 +636,7 @@ def test_shared_workspace_and_v2_do_not_import_v1_integration(
 def test_runner_contracts_import_stays_hardware_free(
     _import_isolation_probe: dict[str, Any],
 ) -> None:
-    contracts = _import_isolation_probe["runner_contracts"]
+    contracts = _phase_result(_import_isolation_probe, "runner_contracts")
     loaded = set(contracts["after_runner_contracts_modules"])
     cuda_pkg = contracts["cuda_pkg"]
     v2_pkg = contracts["v2_pkg"]
@@ -630,7 +663,7 @@ def test_runner_contracts_import_stays_hardware_free(
 def test_shared_execution_imports_no_platform_implementation(
     _shared_execution_and_full_logits_probe: dict[str, Any],
 ) -> None:
-    loaded = _shared_execution_and_full_logits_probe["shared_execution_modules"]
+    loaded = _phase_result(_shared_execution_and_full_logits_probe, "shared_execution")["modules"]
     unexpected = [
         name
         for name in loaded
