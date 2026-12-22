@@ -216,6 +216,7 @@ try:
         oot_musa_rejected = False
     oot_musa_modules = sorted(sys.modules)
 
+    oot_platform_cls = type(native.current_platform)
     musa_results = {}
     for platform_name in ("MtmlMUSAPlatform", "NonMtmlMUSAPlatform"):
         for cached in (
@@ -232,7 +233,7 @@ try:
         native_module = ModuleType("vllm_musa.platform")
         native_module.MUSAPlatformBase = type(
             "MUSAPlatformBase",
-            (type(native.current_platform),),
+            (oot_platform_cls,),
             {"device_type": "musa", "__module__": native_module.__name__},
         )
         native_module.MUSAPlatform = type(
