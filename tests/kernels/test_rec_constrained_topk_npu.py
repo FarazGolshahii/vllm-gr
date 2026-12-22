@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import torch
@@ -382,9 +383,9 @@ def test_rec_constrained_topk_npu_real_vocabulary_rows(
     torch.testing.assert_close(actual_logprobs.cpu(), expected_logprobs, rtol=2e-3, atol=2e-3)
 
 
-@pytest.fixture(scope="module")
-def backend(tmp_path_factory: pytest.TempPathFactory) -> Iterator[NPUConstraintBackend]:
-    path = tmp_path_factory.mktemp("rec_constrained_topk_npu") / "table.safetensors"
+@pytest.fixture
+def backend(tmp_path: Path) -> Iterator[NPUConstraintBackend]:
+    path = tmp_path / "table.safetensors"
     digest = save_constraint_table_artifact(make_table(), path)
     loaded = load_constraint_backend(
         ConstraintTableSpec(
